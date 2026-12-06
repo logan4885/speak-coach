@@ -1,0 +1,8 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>刷新中</title></head><body style="font-family:sans-serif;padding:32px;text-align:center"><h3 id="m">正在清理旧缓存…</h3><script>
+(async()=>{
+ try{ const rs=await navigator.serviceWorker.getRegistrations(); for(const r of rs) await r.unregister(); }catch(e){}
+ try{ const ks=await caches.keys(); for(const k of ks) await caches.delete(k); }catch(e){}
+ document.getElementById('m').textContent='完成，正在打开新版…';
+ setTimeout(()=>location.replace('./?r='+Date.now()),600);
+})();
+</script></body></html>
