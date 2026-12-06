@@ -370,7 +370,7 @@ label.f{display:block;font-size:13px;color:var(--sub);margin:12px 0 6px}
 </nav>
 
 <script>
-const APP_VERSION = '2026-12-06 · 笔记本记忆训练';
+const APP_VERSION = '2026-12-06 · 语音复习';
 /* =========================================================
    基础工具
    ========================================================= */
@@ -1240,7 +1240,8 @@ function memRenderCard(){
   let body;
   if(!c.revealed){
     body = `${hintTxt}
-      <input id="memIn" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="用英文说出或输入（也可以只在脑子里想）" value="${esc(c.typed)}" style="width:100%">
+      <div class="row" style="flex-wrap:nowrap;gap:8px"><input id="memIn" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="说出或输入英文（也可以只在脑子里想）" value="${esc(c.typed)}" style="flex:1;min-width:0"><button class="btn" id="memMic" type="button" style="white-space:nowrap">🎙️ 说</button></div>
+      <div class="muted" id="memMicSt" style="margin-top:4px;min-height:18px"></div>
       <div class="row" style="margin-top:10px">
         <button class="btn" id="memHintBtn">${c.hint >= 2 ? '看完整答案（算忘记）' : '获取提示'}</button>
         <button class="btn primary" id="memCheck">${'核对答案'}</button>
@@ -1268,19 +1269,48 @@ function memRenderCard(){
     <div style="height:6px;background:var(--line);border-radius:3px;margin:8px 0"><div style="height:6px;width:${total ? doneN / total * 100 : 0}%;background:var(--pri);border-radius:3px"></div></div>
     <div style="font-size:20px;font-weight:650;margin:14px 0 6px;text-align:center">${esc(e.cue)}</div>
     ${body}</div>`;
-  $('#memExit').onclick = () => { memCard = null; memHome(); };
+  $('#memExit').onclick = async () => { await memStopRec(); memCard = null; memHome(); };
   const inp = $('#memIn');
   if(inp){
     inp.oninput = () => c.typed = inp.value;
     inp.onkeydown = ev => { if(ev.key === 'Enter'){ ev.preventDefault(); memReveal(false); } };   // Enter 只核对，不直接评分
   }
   const on = (id, fn) => { const el = $('#' + id); if(el) el.onclick = fn; };
-  on('memHintBtn', () => { if(c.hint >= 2){ c.hint = 3; memReveal(true); } else { c.hint++; memRenderCard(); } });   // 提示只能前进，不能回退
-  on('memCheck', () => memReveal(false));
-  on('memGiveUp', () => memReveal(true));
+  on('memHintBtn', async () => { await memStopRec(); if(c.hint >= 2){ c.hint = 3; memReveal(true); } else { c.hint++; memRenderCard(); } });   // 提示只能前进，不能回退
+  on('memCheck', async () => { await memStopRec(); memReveal(false); });
+  on('memGiveUp', async () => { await memStopRec(); memReveal(true); });
+  on('memMic', () => memVoice());
   on('memAlias', () => { const m = mem.meta[e.id] || (mem.meta[e.id] = {}); (m.aliases = m.aliases || []).push(c.typed.trim()); memSave(); toast('已加入等价答案'); c.matched = true; c.verify = 'alias'; memRenderCard(); });
   document.querySelectorAll('#memArea [data-rate]').forEach(b => b.onclick = () => memRate(b.dataset.rate));
   if(inp && !c.revealed) setTimeout(() => inp.focus({preventScroll: true}), 50);
+}
+/* 语音作答：录音 → 转成英文文字（不纠错）→ 填入输入框，可修改，再点「核对答案」 */
+const SCHEMA_MEMVOICE = {type:'OBJECT', properties:{understood:BOOL, transcript:STR}, required:['understood','transcript']};
+async function memStopRec(){ if(Rec.active && Rec.owner && Rec.owner.id === 'memMic'){ try{ await Rec.stop(); }catch(e){} } }
+async function memVoice(){
+  const c = memCard, btn = $('#memMic'), st = $('#memMicSt'); if(!c || !btn || busy || Rec.starting) return;
+  if(Rec.active){
+    if(Rec.owner !== btn) return toast('另一个录音正在进行');
+    btn.textContent = '🎙️ 说'; btn.classList.remove('primary'); st.textContent = '';
+    const {blob, dur} = await Rec.stop();
+    if(dur < 0.7){ st.textContent = '太短了，再说一次吧（不会算作忘记）'; return; }
+    if(!activeKey()){ st.textContent = '语音识别需要先在「设置」里填 API Key，现在可以直接打字'; return; }
+    busy = true; st.textContent = '正在识别…'; btn.disabled = true;
+    try{
+      const r = await gemini({system:'Transcribe the English speech verbatim. Do NOT correct grammar or wording, do NOT translate, do NOT add anything. If the audio is silent or not understandable, set understood to false and transcript to an empty string.',
+        parts: await buildParts({blob}, '学生的回答'), schema:SCHEMA_MEMVOICE, temperature:0});
+      if(memCard !== c || c.revealed) return;
+      if(!r.understood || !r.transcript.trim()){ st.textContent = '没听清，再说一次吧（不会算作忘记）'; }
+      else{ c.typed = r.transcript.trim(); const inp = $('#memIn'); if(inp) inp.value = c.typed; st.textContent = '识别结果可以修改，确认后点「核对答案」'; }
+    }catch(e){ st.textContent = '识别失败：' + e.message + '（可以重说，或直接打字；不会算作忘记）'; }
+    finally{ busy = false; if(btn.isConnected) btn.disabled = false; }
+  }else{
+    try{
+      Player.stop();
+      await Rec.start(btn, s => st.textContent = `● 录音中 ${s}s · 说完再点一下`);
+      btn.textContent = '⏹ 说完了'; btn.classList.add('primary'); st.textContent = '● 录音中 0s · 说完再点一下';
+    }catch(e){ st.textContent = micError(e); }
+  }
 }
 function memReveal(giveUp){
   const c = memCard; if(!c || c.revealed) return;
