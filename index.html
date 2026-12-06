@@ -220,14 +220,17 @@ label.f{display:block;font-size:13px;color:var(--sub);margin:12px 0 6px}
 
 <!-- ============ 复习 ============ -->
 <section class="view" id="v-review">
-  <div class="card">
-    <h3>主动复习</h3>
-    <div class="muted" id="revSummary"></div>
-  </div>
-  <div id="revArea"></div>
-  <div class="card">
-    <div class="row" style="justify-content:space-between"><h3 style="margin:0">全部纠正过的句子</h3><span class="muted" id="allCount"></span></div>
-    <div id="allItems"></div>
+  <div id="memArea"></div>
+  <div id="memRest">
+    <details class="card" id="legacyRev">
+      <summary><b>🎙️ 口说复习（AI 检查）</b></summary>
+      <div class="muted" id="revSummary" style="margin-top:6px"></div>
+      <div id="revArea"></div>
+    </details>
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><h3 style="margin:0">全部表达</h3><span class="muted" id="allCount"></span></div>
+      <div id="allItems"></div>
+    </div>
   </div>
 </section>
 
@@ -341,7 +344,7 @@ label.f{display:block;font-size:13px;color:var(--sub);margin:12px 0 6px}
 </nav>
 
 <script>
-const APP_VERSION = '2026-12-06 · 中英互译';
+const APP_VERSION = '2026-12-06 · 记忆训练';
 /* =========================================================
    基础工具
    ========================================================= */
@@ -362,6 +365,10 @@ const S = {
   words: LS.get('words', [])    // 单词造句 [{w,ph,pos,mean,added,level,due,tries,passes,best}]
 };
 function save(){ for(const k of ['settings','items','tags','log','topics','words']) LS.set(k, S[k]); refreshBadges(); }
+// 记忆训练数据（状态+日志+会话+补充线索，单键原子写入）
+let mem = Object.assign({v:1, states:{}, logs:[], session:null, meta:{}, cfg:{}}, LS.get('mem', {}));
+mem.cfg = Object.assign({maxDue:20, maxNew:5}, mem.cfg || {});
+const memSave = () => { mem.logs = mem.logs.slice(-4000); LS.set('mem', mem); refreshBadges(); };
 
 let toastT;
 function toast(msg, ms=2600){
@@ -935,7 +942,7 @@ function applyCheck(item, c){
 }
 const dueItems = () => S.items.filter(i => i.due <= Date.now());
 function refreshBadges(){
-  const n = dueItems().length, b = $('#dueBadge');
+  const n = memDueCount(), b = $('#dueBadge');
   b.textContent = n > 99 ? '99+' : n; b.classList.toggle('hidden', !n);
 }
 
@@ -960,20 +967,8 @@ function renderReview(){
     mountInput($('#revMic'), handleReview, {small:true, hint:'点一下，用英语说出上面的意思'});
     $('#skipRev').onclick = () => { const d = dueItems(); revItem = d[(d.indexOf(it)+1) % d.length]; renderReview(); };
   }else area.innerHTML = '';
-  // 全部句子
-  $('#allCount').textContent = `${S.items.length} 句`;
-  $('#allItems').innerHTML = S.items.slice(0, 200).map(i => `<div class="item">
-    <div class="muted">${esc(i.cue_zh)}</div>
-    <div style="color:#7a3b3b;text-decoration:line-through;font-size:14px">${esc(i.original)}</div>
-    <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><b style="font-size:15px">${esc(i.natural)}</b><button class="say" data-say="${esc(i.natural)}">🔊</button></div>
-    <div class="row" style="justify-content:space-between"><span class="prog">熟练度 ${i.level}/${INTERVALS.length-1} · ${i.due <= Date.now() ? '待复习' : '下次 ' + new Date(i.due).toLocaleDateString()}</span><button class="link" data-del="${i.id}" style="color:var(--sub)">删除</button></div>
-  </div>`).join('') || '<div class="muted">暂无</div>';
+  memHome(); renderMemList();
 }
-$('#allItems').onclick = e => {
-  const b = e.target.closest('[data-del]'); if(!b) return;
-  if(!confirm('删除这句？')) return;
-  S.items = S.items.filter(i => i.id !== b.dataset.del); save(); renderReview();
-};
 async function handleReview(input){
   const it = revItem, out = $('#revOut'); busy = true;
   out.innerHTML = loadingHTML('正在检查…');
@@ -986,6 +981,341 @@ async function handleReview(input){
   }catch(e){ out.innerHTML = `<div class="verdict fail">${esc(e.message)}</div>`; }
   busy = false;
 }
+
+/* =========================================================
+   记忆训练（主动回忆 + 间隔复习）—— 按 PRD P0 实现
+   数据：localStorage 单键 sc_mem（状态+日志一次性原子写入）
+   ========================================================= */
+const MEM_INTERVALS = [1, 3, 7, 14, 30, 60, 90];
+const MEM_ALGO = 'simple-v1';
+const MIN = 60000, HOUR = 3600000;
+const memUid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const memHash = s => { let h = 5381; for(const c of String(s)) h = ((h << 5) + h + c.charCodeAt(0)) | 0; return (h >>> 0).toString(36); };
+function memNorm(s){ return String(s || '').normalize('NFKC').replace(/[‘’‛`´]/g, "'").replace(/[“”„]/g, '"').replace(/\s+/g, ' ').trim().toLowerCase(); }
+const memMidnight = (now = Date.now()) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); };
+
+/* ---- 训练池：把现有记录映射成「表达」，不复制、不改动原记录 ---- */
+function memPool(){
+  const out = [];
+  const mk = (id, kind, cue, target, aliasSrc, created, extra) => {
+    const meta = mem.meta[id] || {};
+    cue = (meta.cue || cue || '').trim(); target = (target || '').trim();
+    return Object.assign({id, kind, cue, target, created: created || 0,
+      aliases: [...new Set([target, ...aliasSrc, ...(meta.aliases || [])].filter(Boolean).map(memNorm))],
+      enabled: !meta.paused, valid: !!(cue && target), rev: memHash(cue + '|' + target)}, extra);
+  };
+  for(const i of S.items) out.push(mk(i.id, 'sentence', i.cue_zh, i.natural || i.corrected, [i.corrected, i.natural], i.created, {example: i.natural || '', also: i.corrected, src: i}));
+  for(const w of S.words) out.push(mk('w:' + w.w, 'word', w.mean ? ((w.pos ? w.pos + ' ' : '') + w.mean) : '', w.w, [], w.added, {example: w.best || '', also: '', src: w}));
+  return out;
+}
+const memPoolMap = () => Object.fromEntries(memPool().map(e => [e.id, e]));
+function memFresh(exp){
+  return {expressionId: exp.id, stage: -1, dueAt: null, lastReviewedAt: null, firstReviewedAt: null, reviewCount: 0, lapses: 0,
+    unassistedSuccessCount: 0, delayedSuccessStreak: 0, lastEffective: null, algorithmVersion: MEM_ALGO, contentRevision: exp.rev};
+}
+// 内容实质变化（目标表达/线索）→ 版本不同 → 视为全新，旧日志保留
+const memGet = exp => { const st = mem.states[exp.id]; return st && st.contentRevision === exp.rev ? st : null; };
+function memStatus(st){
+  if(!st || !st.reviewCount) return '未开始';
+  if(st.stage >= 3 && st.delayedSuccessStreak >= 3) return '稳定回忆';
+  return st.lastEffective === 'good' ? '已能回忆' : '学习中';
+}
+
+/* ---- 调度（纯函数，可固定时钟测试）---- */
+function memSchedule(state, review, now){
+  const rating = (review.gaveUp || review.rating === 'again') ? 'again'
+    : (review.hintLevel > 0 && review.rating === 'good') ? 'hard' : review.rating;
+  const next = Object.assign({}, state, {lastReviewedAt: now, lastEffective: rating, firstReviewedAt: state.firstReviewedAt || now});
+  if(rating === 'again'){
+    next.stage = -1; next.dueAt = now + 10 * MIN; next.lapses += 1; next.delayedSuccessStreak = 0;
+  }else if(rating === 'hard'){
+    next.stage = Math.max(-1, state.stage - 1); next.dueAt = now + DAY; next.delayedSuccessStreak = 0;
+  }else{
+    next.stage = Math.min(6, state.stage + 1); next.dueAt = now + MEM_INTERVALS[next.stage] * DAY;
+    next.unassistedSuccessCount += 1;
+    if(review.delayedEligible) next.delayedSuccessStreak += 1;
+  }
+  next.reviewCount += 1;
+  next.effective = rating;
+  return next;
+}
+
+/* ---- 队列 ---- */
+function memBuckets(now = Date.now()){
+  const pool = memPool().filter(e => e.valid && e.enabled);
+  const due = [], fresh = [];
+  for(const e of pool){
+    const st = memGet(e);
+    if(st && st.reviewCount > 0){ if(st.dueAt != null && st.dueAt <= now) due.push([e, st]); }
+    else fresh.push(e);
+  }
+  const relearn = due.filter(([, st]) => st.stage === -1).sort((a, b) => a[1].dueAt - b[1].dueAt);
+  const normal = due.filter(([, st]) => st.stage !== -1).sort((a, b) => a[1].dueAt - b[1].dueAt);
+  fresh.sort((a, b) => a.created - b.created);
+  const m0 = memMidnight(now);
+  const newToday = pool.filter(e => { const st = memGet(e); return st && st.firstReviewedAt >= m0; }).length;
+  return {pool, relearn, normal, dueCount: due.length, fresh, newToday, allowedNew: Math.max(0, mem.cfg.maxNew - newToday)};
+}
+const memDueCount = () => memBuckets().dueCount;
+function memBuildQueue(opts = {}){
+  const b = memBuckets();
+  let q = [];
+  if(opts.free){
+    const arr = b.pool.map(e => [e, memGet(e)]).filter(([, st]) => st && st.reviewCount > 0)
+      .sort((a, b2) => (a[1].stage - b2[1].stage) || (a[1].lapses < b2[1].lapses ? 1 : -1)).slice(0, 10);
+    q = arr.map(([e]) => e);
+  }else if(opts.single){
+    q = b.pool.filter(e => e.id === opts.single);
+  }else if(opts.extraNew){
+    q = b.fresh.slice(0, 5);
+  }else{
+    q = [...b.relearn, ...b.normal].slice(0, mem.cfg.maxDue).map(([e]) => e).concat(b.fresh.slice(0, b.allowedNew));
+  }
+  if(!q.length) return null;
+  return {sessionId: memUid(), createdAt: Date.now(), free: !!(opts.free || opts.single), status: 'active',
+    queue: q.map(e => ({qid: memUid(), id: e.id, rev: e.rev, retry: false, notBefore: 0, done: false})),
+    retries: {}, startedAt: Date.now()};
+}
+
+/* ---- 提交（幂等 + 原子写入）---- */
+function memSubmit(entry, r){
+  const s = mem.session; if(!s || entry.done) return null;
+  if(mem.logs.some(l => l.reviewId === entry.qid)) { entry.done = true; memSave(); return null; }   // 幂等：重复提交不重复写入
+  const exp = memPoolMap()[entry.id];
+  if(!exp || exp.rev !== entry.rev || !exp.enabled){ entry.done = true; memSave(); return null; }  // 旧题不能更新新内容
+  const now = Date.now();
+  const st = memGet(exp) || memFresh(exp);
+  const formal = !s.free && !entry.retry;
+  const delayedEligible = formal && r.hintLevel === 0 && !r.gaveUp && st.lastReviewedAt != null && now - st.lastReviewedAt >= 20 * HOUR;
+  const after = formal ? memSchedule(st, {rating: r.rating, hintLevel: r.hintLevel, gaveUp: r.gaveUp, delayedEligible}, now) : st;
+  const eff = formal ? after.effective : (r.gaveUp ? 'again' : (r.hintLevel > 0 && r.rating === 'good' ? 'hard' : r.rating));
+  const log = {reviewId: entry.qid, sessionId: s.sessionId, expressionId: exp.id, contentRevision: exp.rev, mode: 'recall',
+    reviewedAt: now, rating: r.rating, effectiveRating: eff, hintLevel: r.hintLevel, gaveUp: !!r.gaveUp, verificationType: r.verify,
+    durationMs: r.durationMs, isScheduled: formal, delayedEligible, stageBefore: st.stage, stageAfter: after.stage, dueBefore: st.dueAt, dueAfter: after.dueAt};
+  if(formal){ delete after.effective; mem.states[exp.id] = after; }
+  mem.logs.push(log);
+  entry.done = true;
+  if(formal && eff === 'again' && (s.retries[exp.id] || 0) < 2){
+    s.retries[exp.id] = (s.retries[exp.id] || 0) + 1;
+    s.queue.push({qid: memUid(), id: exp.id, rev: exp.rev, retry: true, notBefore: now + 10 * MIN, done: false});
+  }
+  memSave();
+  return log;
+}
+
+/* ---- 提示 ---- */
+function memMaskWord(w, keep){ let n = 0; return [...w].map(ch => /[A-Za-z]/.test(ch) ? (n++ < keep ? ch : '_') : ch).join(''); }
+function memHint(target, level){
+  const ws = target.split(/\s+/).filter(Boolean), n = ws.length;
+  const letters = w => (w.match(/[A-Za-z]/g) || []).length;
+  if(level === 1) return ws.map(w => memMaskWord(w, letters(w) >= 3 && !(n === 1 && letters(w) <= 3) ? 1 : 0)).join(' ');
+  if(n === 1){ const L = letters(ws[0]); return memMaskWord(ws[0], Math.max(0, Math.min(L - 1, Math.ceil(L / 2)))); }
+  const reveal = Math.min(n - 1, Math.max(1, Math.ceil(n * 0.6)));
+  return ws.map((w, i) => i < reveal ? w : memMaskWord(w, 0)).join(' ');
+}
+
+/* ---- UI ---- */
+let memCard = null;   // 当前题的临时状态（不持久化）
+const memPct = (a, b) => b ? Math.round(a / b * 100) + '%' : '暂无数据';
+const memFmtDue = ts => { if(ts == null) return '—'; const d = ts - Date.now(); if(d <= 0) return '已到期'; return d < HOUR ? Math.ceil(d / MIN) + ' 分钟后' : d < DAY ? Math.round(d / HOUR) + ' 小时后' : new Date(ts).toLocaleDateString(); };
+function memStats(){
+  const b = memBuckets(), m0 = memMidnight();
+  const formal = mem.logs.filter(l => l.isScheduled);
+  const ok = formal.filter(l => l.rating === 'good' && l.hintLevel === 0 && !l.gaveUp);
+  const stable = b.pool.filter(e => memStatus(memGet(e)) === '稳定回忆').length;
+  return {total: S.items.length + S.words.length, due: b.dueCount,
+    today: new Set(formal.filter(l => l.reviewedAt >= m0).map(l => l.expressionId)).size,
+    firstRate: memPct(ok.length, formal.length), selfN: ok.filter(l => l.verificationType === 'self').length, textN: ok.filter(l => l.verificationType !== 'self').length,
+    stableRate: memPct(stable, b.pool.length)};
+}
+function memHome(){
+  const b = memBuckets(), s = mem.session, area = $('#memArea');
+  const open = s && s.status === 'active' && s.queue.some(memReady);
+  const newShown = Math.min(b.fresh.length, b.allowedNew);
+  const st = memStats();
+  const minutes = Math.max(1, Math.round((Math.min(b.dueCount, mem.cfg.maxDue) + newShown) * 0.4));
+  let main;
+  if(open){
+    const left = s.queue.filter(e => !e.done && !e.retry).length;
+    main = `<div class="muted">上次的训练还没做完（剩 ${left} 题）</div><div class="row" style="margin-top:8px"><button class="btn primary" id="memGo">继续训练</button><button class="btn" id="memAbandon">放弃这一轮</button></div>`;
+  }else if(b.dueCount || newShown){
+    main = `<div style="font-size:15px">待复习 <b>${b.dueCount}</b> · 新表达 <b>${newShown}</b></div><div class="muted">预计 ${minutes}–${minutes + 3} 分钟</div><button class="btn primary block" id="memGo" style="margin-top:10px">开始训练</button>`;
+  }else{
+    main = `<div class="muted">${b.pool.length ? '现在没有到期的表达 🎉' : '还没有可训练的表达。去「练习」里说几句、导入单词或做翻译，再加入复习吧。'}</div>
+      <div class="row" style="margin-top:8px">${b.fresh.length ? '<button class="btn" id="memExtraNew">学习新表达（5 条）</button>' : ''}${b.pool.some(e => memGet(e)) ? '<button class="btn" id="memFree">自由复习</button>' : ''}</div>`;
+  }
+  const missing = memPool().filter(e => e.enabled && !e.valid).length;
+  area.innerHTML = `<div class="card"><h3>今日记忆训练</h3>${main}
+    ${missing ? `<div class="muted" style="margin-top:8px">有 ${missing} 条缺少中文线索（待补充），暂不出题，可在下面的列表里补充。</div>` : ''}</div>
+    <div class="card"><h3>训练概览</h3><div class="muted" style="line-height:1.9">
+      累计表达 ${st.total} · 今日待复习 ${st.due} · 今日完成 ${st.today}<br>
+      首次无提示成功率 ${st.firstRate}${st.firstRate !== '暂无数据' ? `（文本核对 ${st.textN} / 自评 ${st.selfN}）` : ''}<br>
+      稳定回忆率 ${st.stableRate}　<span style="font-size:12px">（启发式指标，不代表真实语言水平）</span></div>
+      <details style="margin-top:8px"><summary class="muted">每日上限设置</summary>
+        <div class="row" style="margin-top:6px">到期最多 <input type="number" id="cfgDue" min="1" max="200" value="${mem.cfg.maxDue}" style="width:64px"> 条 · 新表达 <input type="number" id="cfgNew" min="0" max="50" value="${mem.cfg.maxNew}" style="width:64px"> 条</div></details>
+    </div>`;
+  $('#memRest').classList.remove('hidden');
+  const on = (id, fn) => { const el = $('#' + id); if(el) el.onclick = fn; };
+  on('memGo', () => memStart(null));
+  on('memAbandon', () => { if(confirm('放弃后，本轮未做的题仍保留到期状态，不会丢。')){ mem.session = null; memSave(); memHome(); } });
+  on('memExtraNew', () => memStart({extraNew: true}));
+  on('memFree', () => memStart({free: true}));
+  const cd = $('#cfgDue'), cn = $('#cfgNew');
+  if(cd) cd.onchange = () => { mem.cfg.maxDue = Math.max(1, Math.min(200, +cd.value || 20)); memSave(); memHome(); };
+  if(cn) cn.onchange = () => { mem.cfg.maxNew = Math.max(0, Math.min(50, +cn.value || 0)); memSave(); memHome(); };
+}
+function memStart(opts){
+  const s = mem.session;
+  if(!opts && s && s.status === 'active' && s.queue.some(memReady)){ memNext(); return; }
+  const ns = memBuildQueue(opts || {});
+  if(!ns){ toast('没有可训练的内容'); return; }
+  mem.session = ns; memSave(); memNext();
+}
+function memReady(e){ return !e.done && (!e.retry || e.notBefore <= Date.now()); }
+function memNext(){
+  const s = mem.session;
+  const map = memPoolMap();
+  for(const e of s.queue){                       // 跳过已删除/暂停/内容已变化的题，不产生训练记录
+    if(!e.done && map[e.id] && (map[e.id].rev !== e.rev || !map[e.id].enabled || !map[e.id].valid)) e.done = true;
+    if(!e.done && !map[e.id]) e.done = true;
+  }
+  const cur = s.queue.find(memReady);
+  if(!cur){ memResult(); return; }
+  memCard = {entry: cur, exp: map[cur.id], hint: 0, revealed: false, gaveUp: false, verify: 'self', typed: '', started: Date.now(), matched: null};
+  memRenderCard();
+}
+function memRenderCard(){
+  const s = mem.session, c = memCard, e = c.exp;
+  const total = s.queue.filter(x => !x.retry).length, doneN = s.queue.filter(x => !x.retry && x.done).length;
+  $('#memRest').classList.add('hidden');
+  const hintTxt = c.hint ? `<div style="font-family:ui-monospace,Menlo,monospace;font-size:18px;letter-spacing:1px;margin:8px 0;color:var(--pri)">${esc(memHint(e.target, Math.min(c.hint, 2)))}</div>` : '';
+  let body;
+  if(!c.revealed){
+    body = `${hintTxt}
+      <input id="memIn" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="用英文说出或输入（也可以只在脑子里想）" value="${esc(c.typed)}" style="width:100%">
+      <div class="row" style="margin-top:10px">
+        <button class="btn" id="memHintBtn">${c.hint >= 2 ? '看完整答案（算忘记）' : '获取提示'}</button>
+        <button class="btn primary" id="memCheck">${'核对答案'}</button>
+      </div>
+      <button class="link" id="memGiveUp" style="margin-top:8px;color:var(--sub)">想不起来，显示答案</button>`;
+  }else{
+    const eff = c.gaveUp ? 'again' : c.hint > 0 ? 'hard' : null;
+    const verdict = c.matched === true ? `<div class="verdict pass">✓ 与目标表达一致</div>` : c.matched === false ? `<div class="verdict fail">与目标表达不同（不一定是错，请自己对照）</div>` : '';
+    body = `${verdict}<div class="flow report" style="margin-top:8px">
+        <div class="row" style="flex-wrap:nowrap;justify-content:space-between"><b style="font-size:18px">${esc(e.target)}</b><button class="say" data-say="${esc(e.target)}">🔊</button></div>
+        <div class="muted" style="margin-top:4px">含义：${esc(e.cue)}</div>
+        ${e.also && memNorm(e.also) !== memNorm(e.target) ? `<div class="muted">也可以说：${esc(e.also)}</div>` : ''}
+        ${e.kind === 'word' && e.example ? `<div class="muted">你造过的句子：${esc(e.example)}</div>` : ''}
+      </div>
+      ${c.matched === false && c.typed.trim() ? `<button class="link" id="memAlias" style="margin-top:6px">把我写的加为等价答案</button>` : ''}
+      <div class="muted" style="margin:10px 0 6px">${c.gaveUp ? '你选择了看答案，按「忘记」计。' : c.hint ? '用了提示，选「熟练」也只按「困难」计。' : '诚实评价这次的回忆：'}</div>
+      <div class="row" style="flex-wrap:nowrap;gap:8px">
+        <button class="btn" data-rate="again" style="flex:1">忘记</button>
+        <button class="btn" data-rate="hard" style="flex:1" ${c.gaveUp ? 'disabled' : ''}>困难</button>
+        <button class="btn primary" data-rate="good" style="flex:1" ${c.gaveUp ? 'disabled' : ''}>熟练</button>
+      </div>`;
+  }
+  $('#memArea').innerHTML = `<div class="flow retry">
+    <div class="row" style="justify-content:space-between"><button class="link" id="memExit">× 退出</button><span class="muted">${doneN + 1} / ${total}${s.free ? ' · 自由练习（不影响复习计划）' : ''}${c.entry.retry ? ' · 重练' : ''}</span></div>
+    <div style="height:6px;background:var(--line);border-radius:3px;margin:8px 0"><div style="height:6px;width:${total ? doneN / total * 100 : 0}%;background:var(--pri);border-radius:3px"></div></div>
+    <div style="font-size:20px;font-weight:650;margin:14px 0 6px;text-align:center">${esc(e.cue)}</div>
+    ${body}</div>`;
+  $('#memExit').onclick = () => { memCard = null; memHome(); };
+  const inp = $('#memIn');
+  if(inp){
+    inp.oninput = () => c.typed = inp.value;
+    inp.onkeydown = ev => { if(ev.key === 'Enter'){ ev.preventDefault(); memReveal(false); } };   // Enter 只核对，不直接评分
+  }
+  const on = (id, fn) => { const el = $('#' + id); if(el) el.onclick = fn; };
+  on('memHintBtn', () => { if(c.hint >= 2){ c.hint = 3; memReveal(true); } else { c.hint++; memRenderCard(); } });   // 提示只能前进，不能回退
+  on('memCheck', () => memReveal(false));
+  on('memGiveUp', () => memReveal(true));
+  on('memAlias', () => { const m = mem.meta[e.id] || (mem.meta[e.id] = {}); (m.aliases = m.aliases || []).push(c.typed.trim()); memSave(); toast('已加入等价答案'); c.matched = true; c.verify = 'alias'; memRenderCard(); });
+  document.querySelectorAll('#memArea [data-rate]').forEach(b => b.onclick = () => memRate(b.dataset.rate));
+  if(inp && !c.revealed) setTimeout(() => inp.focus({preventScroll: true}), 50);
+}
+function memReveal(giveUp){
+  const c = memCard; if(!c || c.revealed) return;
+  const inp = $('#memIn'); if(inp) c.typed = inp.value;
+  c.revealed = true; c.gaveUp = !!giveUp;
+  const t = memNorm(c.typed);
+  if(giveUp || !t){ c.matched = null; c.verify = 'self'; }
+  else if(t === memNorm(c.exp.target)){ c.matched = true; c.verify = 'exact'; }
+  else if(c.exp.aliases.includes(t)){ c.matched = true; c.verify = 'alias'; }
+  else { c.matched = false; c.verify = 'self'; }
+  memRenderCard();
+}
+let memRating = false;
+function memRate(rating){
+  const c = memCard; if(!c || !c.revealed || memRating) return;
+  memRating = true;                                  // 防重复点击
+  const log = memSubmit(c.entry, {rating: c.gaveUp ? 'again' : rating, hintLevel: c.hint >= 3 ? 3 : c.hint, gaveUp: c.gaveUp, verify: c.verify, durationMs: Date.now() - c.started});
+  memRating = false;
+  if(log && log.isScheduled) toast('下次复习：' + memFmtDue(log.dueAfter));
+  memCard = null; memNext();
+}
+function memResult(){
+  const s = mem.session; memCard = null;
+  s.status = 'completed'; memSave();
+  const logs = mem.logs.filter(l => l.sessionId === s.sessionId);
+  const first = logs.filter(l => l.isScheduled);
+  const ok = first.filter(l => l.rating === 'good' && l.hintLevel === 0 && !l.gaveUp).length;
+  const redo = first.filter(l => l.effectiveRating === 'again').length;
+  const waiting = s.queue.filter(e => !e.done).length;
+  const map = memPoolMap();
+  const lines = first.slice(-30).map(l => { const e = map[l.expressionId]; return e ? `<div class="item"><b>${esc(e.target)}</b> <span class="muted">${l.effectiveRating === 'again' ? '忘记' : l.effectiveRating === 'hard' ? '困难' : '熟练'} · 下次 ${memFmtDue(l.dueAfter)}</span></div>` : ''; }).join('');
+  $('#memArea').innerHTML = `<div class="card"><h3>本轮完成 ✅</h3>
+    <div style="line-height:1.9">${s.free ? '自由练习 ' + logs.length + ' 题（不影响复习计划）' : `实际训练 <b>${first.length}</b> 题 · 首次无提示回忆成功 <b>${ok}</b> · 需要重练 <b>${redo}</b>`}</div>
+    ${waiting ? `<div class="muted">另有 ${waiting} 题会在 10 分钟后到期，稍后再来重练。</div>` : ''}
+    <div class="muted" style="margin-top:6px">训练表现只是记忆掌握情况的近似指标，不是大脑真实的记忆概率。</div>
+    ${lines ? `<details style="margin-top:8px"><summary>本轮明细与下次安排</summary>${lines}</details>` : ''}
+    <button class="btn primary block" id="memDone" style="margin-top:10px">返回</button></div>`;
+  $('#memDone').onclick = () => { mem.session = null; memSave(); memHome(); renderMemList(); refreshBadges(); };
+}
+
+/* ---- 列表 + 单条「记忆状态」---- */
+function renderMemList(){
+  const pool = memPool(), logsBy = {};
+  for(const l of mem.logs) (logsBy[l.expressionId] = logsBy[l.expressionId] || []).push(l);
+  pool.sort((a, b) => b.created - a.created);
+  $('#allCount').textContent = `${pool.length} 条`;
+  $('#allItems').innerHTML = pool.slice(0, 200).map(e => {
+    const st = memGet(e), logs = (logsBy[e.id] || []).filter(l => l.contentRevision === e.rev), lastBad = [...logs].reverse().find(l => l.effectiveRating === 'again');
+    const status = !e.valid ? '待补充' : !e.enabled ? '已暂停' : memStatus(st);
+    const it = e.kind === 'sentence' ? e.src : null;
+    return `<div class="item" data-xid="${esc(e.id)}">
+      <div class="muted">${esc(e.cue) || '（缺少中文线索）'}</div>
+      ${it ? `<div style="color:#7a3b3b;text-decoration:line-through;font-size:14px">${esc(it.original)}</div>` : ''}
+      <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><b style="font-size:15px">${esc(e.target)}</b><button class="say" data-say="${esc(e.target)}">🔊</button></div>
+      <div class="row" style="justify-content:space-between"><span class="prog">${e.kind === 'word' ? '单词 · ' : ''}${status}${st && st.dueAt != null && e.valid ? ' · 下次 ' + memFmtDue(st.dueAt) : ''}</span><button class="link" data-xdel="${esc(e.id)}" style="color:var(--sub)">删除</button></div>
+      <details style="margin-top:4px"><summary class="muted">记忆状态</summary><div class="muted" style="line-height:1.8;margin-top:4px">
+        当前状态：${status}<br>上次训练：${st && st.lastReviewedAt ? new Date(st.lastReviewedAt).toLocaleString() : '—'}<br>
+        下次训练：${st && st.dueAt != null ? new Date(st.dueAt).toLocaleString() : '—'}<br>
+        正式回忆 ${st ? st.reviewCount : 0} 次 · 无提示成功 ${st ? st.unassistedSuccessCount : 0} 次 · 忘记 ${st ? st.lapses : 0} 次<br>
+        最近一次出错：${lastBad ? new Date(lastBad.reviewedAt).toLocaleString() : '—'}
+        ${logs.length ? `<div style="margin-top:4px">最近记录：${logs.slice(-5).reverse().map(l => `${new Date(l.reviewedAt).toLocaleDateString()} ${l.effectiveRating === 'again' ? '忘' : l.effectiveRating === 'hard' ? '难' : '熟'}${l.isScheduled ? '' : '(练习)'}`).join(' · ')}</div>` : ''}
+      </div>
+      ${!e.valid ? `<div class="row" style="margin-top:6px;flex-wrap:nowrap"><input data-xcue="${esc(e.id)}" placeholder="补充中文释义/回忆线索" style="flex:1"><button class="btn sm" data-xsave="${esc(e.id)}">保存</button></div>` : `<div class="row" style="margin-top:6px"><button class="btn sm" data-xpractice="${esc(e.id)}" ${e.enabled ? '' : 'disabled'}>练习此表达</button><button class="btn sm" data-xpause="${esc(e.id)}">${e.enabled ? '暂停训练' : '恢复训练'}</button></div>`}
+      </details></div>`;
+  }).join('') || '<div class="muted">暂无</div>';
+}
+$('#allItems').onclick = e => {
+  const t = e.target.closest('button'); if(!t) return;
+  if(t.dataset.xdel){
+    if(!confirm('删除这条？')) return;
+    const id = t.dataset.xdel;
+    if(id.startsWith('w:')) S.words = S.words.filter(w => 'w:' + w.w !== id); else S.items = S.items.filter(i => i.id !== id);
+    save(); renderReview();
+  }else if(t.dataset.xpause){
+    const m = mem.meta[t.dataset.xpause] || (mem.meta[t.dataset.xpause] = {}); m.paused = !m.paused; memSave(); renderReview();
+  }else if(t.dataset.xsave){
+    const v = document.querySelector(`[data-xcue="${CSS.escape(t.dataset.xsave)}"]`).value.trim(); if(!v) return toast('先写点内容');
+    (mem.meta[t.dataset.xsave] = mem.meta[t.dataset.xsave] || {}).cue = v; memSave(); renderReview(); toast('已补充，会进入新表达队列');
+  }else if(t.dataset.xpractice){
+    const ns = memBuildQueue({single: t.dataset.xpractice}); if(!ns) return;
+    mem.session = ns; memSave(); scrollTo({top: 0}); memNext();
+  }
+};
 
 function renderProfile(){
   const recent = S.log.filter(l => typeof l.score === 'number').slice(-20);
@@ -1560,7 +1890,7 @@ $('#testSet').onclick = async () => {
 for(const [id,k] of [['setLevel','level'],['setAccent','accent']]) $('#'+id).onchange = e => { S.settings[k] = e.target.value; save(); };
 $('#setRate').oninput = e => { S.settings.rate = +e.target.value; $('#rateV').textContent = e.target.value + 'x'; save(); };
 $('#expBtn').onclick = () => {
-  const data = JSON.stringify({v:1, items:S.items, tags:S.tags, log:S.log, words:S.words, trans:S.trans}, null, 1);
+  const data = JSON.stringify({v:1, items:S.items, tags:S.tags, log:S.log, words:S.words, trans:S.trans, mem}, null, 1);
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], {type:'application/json'}));
   a.download = `口语教练备份-${new Date().toISOString().slice(0,10)}.json`; a.click();
 };
@@ -1569,13 +1899,13 @@ $('#impFile').onchange = async e => {
   try{
     const d = JSON.parse(await e.target.files[0].text());
     if(!Array.isArray(d.items)) throw 0;
-    S.items = d.items; S.tags = d.tags || {}; S.log = d.log || []; S.words = d.words || S.words; S.trans = d.trans || S.trans; LS.set('trans', S.trans); save(); renderHeader(); toast('导入成功');
+    S.items = d.items; S.tags = d.tags || {}; S.log = d.log || []; S.words = d.words || S.words; S.trans = d.trans || S.trans; LS.set('trans', S.trans); if(d.mem){ mem = Object.assign({v:1, states:{}, logs:[], session:null, meta:{}, cfg:{maxDue:20, maxNew:5}}, d.mem); memSave(); } save(); renderHeader(); toast('导入成功');
   }catch(err){ toast('文件格式不对'); }
   e.target.value = '';
 };
 $('#clrBtn').onclick = () => {
   if(!confirm('确定清空所有练习记录和错误档案？（API Key 会保留）此操作无法撤销。')) return;
-  S.items = []; S.tags = {}; S.log = []; S.words = []; save(); renderHeader(); toast('已清空');
+  S.items = []; S.tags = {}; S.log = []; S.words = []; mem = {v:1, states:{}, logs:[], session:null, meta:{}, cfg:{maxDue:20, maxNew:5}}; memSave(); save(); renderHeader(); toast('已清空');
 };
 
 /* =========================================================
