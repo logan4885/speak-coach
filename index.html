@@ -145,7 +145,7 @@ label.f{display:block;font-size:13px;color:var(--sub);margin:12px 0 6px}
   <!-- 翻译模式 -->
   <div id="transMode" class="hidden">
     <div class="card">
-      <h3>中文 → 英文</h3>
+      <div class="seg" id="transDirSeg" style="margin-bottom:8px"><button data-d="zh2en" class="on">中文 → 英文</button><button data-d="en2zh">英文 → 中文</button></div>
       <textarea id="transInput" rows="3" placeholder="输入你想说的中文，比如：我最近在学英语口语，希望能和外国人自然地聊天"></textarea>
       <div class="row" style="margin-top:8px;justify-content:space-between">
         <button class="btn sm" id="transMic">🎙️ 说中文</button>
@@ -341,7 +341,7 @@ label.f{display:block;font-size:13px;color:var(--sub);margin:12px 0 6px}
 </nav>
 
 <script>
-const APP_VERSION = '2026-11-26 · 翻译版';
+const APP_VERSION = '2026-12-06 · 中英互译';
 /* =========================================================
    基础工具
    ========================================================= */
@@ -1181,6 +1181,11 @@ const SCHEMA_TRANS = {type:'OBJECT', properties:{
   versions:{type:'ARRAY', items:{type:'OBJECT', properties:{style:STR, en:STR, note:STR}, required:['style','en','note']}},
   phrases:{type:'ARRAY', items:{type:'OBJECT', properties:{zh:STR, en:STR, note:STR}, required:['zh','en','note']}},
   tip:STR}, required:['understood','source_zh','versions','phrases','tip']};
+const SCHEMA_E2Z = {type:'OBJECT', properties:{
+  understood:BOOL, source_en:STR, zh:STR, alt_zh:STR,
+  phrases:{type:'ARRAY', items:{type:'OBJECT', properties:{en:STR, zh:STR, note:STR}, required:['en','zh','note']}},
+  tip:STR}, required:['understood','source_en','zh','alt_zh','phrases','tip']};
+let transDir = LS.get('transDir', 'zh2en');
 S.trans = LS.get('trans', []);
 const saveTrans = () => LS.set('trans', S.trans.slice(0, 100));
 let transCur = null;
@@ -1189,6 +1194,25 @@ async function doTranslate(input){
   const out = $('#transOut'); busy = true;
   out.innerHTML = `<div class="card">${loadingHTML('正在翻译…')}</div>`;
   try{
+    if(transDir === 'en2zh'){
+      const parts = input.text ? [{text:'要翻译的英文：\n' + input.text}] : await buildParts(input, '学生说/播放的英文');
+      const r = await gemini({schema:SCHEMA_E2Z, temperature:0.3, parts,
+        system:`你是英语老师兼翻译，帮中文母语的学生（${LEVEL_NAME[S.settings.level]}水平）把英文翻成自然的中文并讲清楚难点。
+输出 JSON：
+- understood：内容为空或听不清时为 false。
+- source_en：英文原文（录音时写出你听到的英文，逐字转写；已有文字就原样给出）。
+- zh：自然流畅的中文翻译，不要逐字硬译。
+- alt_zh：如果原文有口语/俚语/语气上的细微含义，用一句中文说明其真实语气或潜台词；没有就留空字符串。
+- phrases：2-4 个原文里值得学的单词、词组或习语（en 英文原样、zh 中文意思、note 中文用法提示≤20字）。
+- tip：一句中文提示，指出这句话里中国学生容易误解的点；没有就给个实用建议。
+如果学生输入的其实是中文，就反过来：source_en 写中文原文，zh 写自然的英文翻译。`});
+      if(!r.understood || !r.zh){ out.innerHTML = `<div class="card"><div class="verdict fail">没有识别到要翻译的内容，再试一次吧</div></div>`; busy = false; return; }
+      transCur = {id:Date.now().toString(36), t:Date.now(), dir:'en2zh', en:r.source_en || input.text || '', zh:r.zh, alt:r.alt_zh, phrases:r.phrases || [], tip:r.tip, versions:[{style:'中文', en:r.zh, note:''}]};
+      S.trans.unshift(transCur); saveTrans();
+      renderTransResult(); renderTransHist();
+      if(S.settings.autoplay && transCur.en) speak(transCur.en);
+      busy = false; return;
+    }
     const parts = input.text ? [{text:'要翻译的中文：\n' + input.text}] : await buildParts(input, '学生用中文说的话');
     const r = await gemini({schema:SCHEMA_TRANS, temperature:0.4, parts,
       system:`你是英语口语老师兼翻译，帮中文母语的学生（${LEVEL_NAME[S.settings.level]}水平）把中文翻成地道英文，重点是能在口语里直接说出来。
@@ -1209,6 +1233,24 @@ async function doTranslate(input){
 }
 function renderTransResult(){
   const r = transCur; if(!r) return;
+  if(r.dir === 'en2zh'){
+    const saved = S.items.some(i => i.id === 'tr-' + r.id);
+    $('#transOut').innerHTML = `<div class="flow report">
+      <div class="row" style="flex-wrap:nowrap;justify-content:space-between"><span class="muted">${esc(r.en)}</span><button class="say" data-say="${esc(r.en)}">🔊</button></div>
+      <div class="pt"><span class="tag type-natural">中文</span><div style="margin-top:4px"><b style="font-size:16px">${esc(r.zh)}</b></div>${r.alt ? `<div class="ex">${esc(r.alt)}</div>` : ''}</div>
+      ${r.phrases.length ? `<div style="margin-top:8px"><b style="font-size:13px">值得记住的表达</b>${r.phrases.map(p => `<div class="pt"><b>${esc(p.en)}</b> <button class="say" data-say="${esc(p.en)}">🔊</button> <span class="muted">${esc(p.zh)}</span><div class="ex">${esc(p.note)}</div></div>`).join('')}</div>` : ''}
+      ${r.tip ? `<div class="pt"><span class="tag type-grammar">注意</span> ${esc(r.tip)}</div>` : ''}
+      <button class="btn block" id="transSave" style="margin-top:8px" ${saved ? 'disabled' : ''}>${saved ? '✓ 已加入复习' : '➕ 加入复习（过几天让我凭中文说出这句英文）'}</button>
+    </div>`;
+    $('#transSave').onclick = () => {
+      const now = Date.now();
+      S.items.unshift({id:'tr-' + r.id, cue_zh:r.zh, original:'（翻译练习）', corrected:r.en, natural:r.en,
+        points:r.phrases.slice(0, 3).map(p => ({type:'vocabulary', tag:p.en, wrong:p.zh, right:p.en, explain:p.note})),
+        created:now, level:0, due:now + DAY, tries:0, passes:0});
+      save(); $('#transSave').disabled = true; $('#transSave').textContent = '✓ 已加入复习'; toast('已加入复习，明天会让你凭中文说出来');
+    };
+    return;
+  }
   const saved = S.items.some(i => i.id === 'tr-' + r.id);
   $('#transOut').innerHTML = `<div class="flow report">
     <div class="muted">${esc(r.zh)}</div>
@@ -1246,8 +1288,10 @@ async function handleTransSay(input){
 }
 function renderTransHist(){
   $('#transHist').innerHTML = S.trans.slice(0, 50).map(t => `<div class="item" data-tr="${t.id}" style="cursor:pointer">
-    <div class="muted">${esc(t.zh)}</div>
-    <div class="row" style="flex-wrap:nowrap;justify-content:space-between"><b style="font-size:15px">${esc(t.versions[0]?.en || '')}</b><button class="say" data-say="${esc(t.versions[0]?.en || '')}">🔊</button></div>
+    ${t.dir === 'en2zh'
+      ? `<div class="muted">${esc(t.en)}</div><div class="row" style="flex-wrap:nowrap;justify-content:space-between"><b style="font-size:15px">${esc(t.zh)}</b><button class="say" data-say="${esc(t.en)}">🔊</button></div>`
+      : `<div class="muted">${esc(t.zh)}</div>
+    <div class="row" style="flex-wrap:nowrap;justify-content:space-between"><b style="font-size:15px">${esc(t.versions[0]?.en || '')}</b><button class="say" data-say="${esc(t.versions[0]?.en || '')}">🔊</button></div>`}
   </div>`).join('') || '<div class="muted">还没有翻译记录</div>';
 }
 $('#transHist').onclick = e => {
@@ -1256,14 +1300,22 @@ $('#transHist').onclick = e => {
   transCur = S.trans.find(t => t.id === it.dataset.tr); renderTransResult(); scrollTo({top:0, behavior:'smooth'});
 };
 $('#transClear').onclick = () => { if(confirm('清空所有翻译记录？')){ S.trans = []; saveTrans(); renderTransHist(); } };
-$('#transBtn').onclick = () => { const t = $('#transInput').value.trim(); if(t) doTranslate({text:t}); else toast('先输入要翻译的中文'); };
+function applyTransDir(){
+  const e2z = transDir === 'en2zh';
+  document.querySelectorAll('#transDirSeg button').forEach(b => b.classList.toggle('on', b.dataset.d === transDir));
+  $('#transInput').placeholder = e2z ? '输入英文，比如：I\'m running late, can we push the meeting back a bit?' : '输入你想说的中文，比如：我最近在学英语口语，希望能和外国人自然地聊天';
+  if(!Rec.active) $('#transMic').textContent = e2z ? '🎙️ 说英文' : '🎙️ 说中文';
+}
+$('#transDirSeg').onclick = e => { const b = e.target.closest('button'); if(!b || Rec.active) return; transDir = b.dataset.d; LS.set('transDir', transDir); applyTransDir(); };
+applyTransDir();
+$('#transBtn').onclick = () => { const t = $('#transInput').value.trim(); if(t) doTranslate({text:t}); else toast(transDir === 'en2zh' ? '先输入要翻译的英文' : '先输入要翻译的中文'); };
 $('#transInput').addEventListener('keydown', e => { if(e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('#transBtn').click(); });
 $('#transMic').onclick = async () => {
   if(busy) return;
   const btn = $('#transMic'), st = $('#transMicStatus');
   if(Rec.active){
     if(Rec.owner !== btn) return toast('另一个录音正在进行');
-    btn.textContent = '🎙️ 说中文'; st.textContent = '';
+    btn.textContent = transDir === 'en2zh' ? '🎙️ 说英文' : '🎙️ 说中文'; st.textContent = '';
     const {blob, dur} = await Rec.stop();
     if(dur < 0.7) return toast('太短了，再说一次吧');
     doTranslate({blob});
